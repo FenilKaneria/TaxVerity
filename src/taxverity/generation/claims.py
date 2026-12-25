@@ -9,12 +9,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-CLAIMS_STAGE_VERSION = 7
+CLAIMS_STAGE_VERSION = 8
 
-# "The Act does not ...", "The Act is silent on ...", "Nothing in the Act
-# ...": the one claim type carrying no citation, recognisable only by its own
-# opening words — kept here, not in verifier.py, since classifying
-# a line by its text is this module's job.
+# Legacy openers stay recognisable so they can be withheld explicitly.
 NO_BASIS_OPENERS = ("The Act does not", "The Act is silent on", "Nothing in the Act")
 
 UNKNOWN_OPENERS = ("This can't yet be determined", "This cannot yet be determined")
@@ -29,9 +26,7 @@ EXAMPLE_MARKER = "[eg]"
 EXAMPLE_OPENERS = (
     "For example", "For instance", "Suppose", "Say ", "Say,", "Imagine", "E.g.", "e.g.",
 )  # fmt: skip
-# A GUIDANCE line is practical process help the Act
-# doesn't contain (where to file, what to keep). It cites nothing and the
-# verifier bars it from stating law; see `verifier._verify_guidance`.
+# Legacy drafts can still use this marker. It never authorizes a step.
 GUIDE_MARKER = "[guide]"
 MARKER = re.compile(r"\[(\d+)\]")
 _NON_CITATION_MARKERS = (CALC_MARKER, FACT_MARKER, EXAMPLE_MARKER, GUIDE_MARKER)
@@ -42,26 +37,13 @@ class ClaimType(StrEnum):
     # markdown heading. Structural only — no citation, no figure, never
     # restates the Act.
     HEADING = "heading"
-    # A sentence or bullet applying or restating the Act — the difference
-    # between "you may deduct X" and "X is deductible" is voice, not
-    # evidence, so both are this one kind. Must cite at least one of the
-    # evidence pack's `[n]` markers (verifier.py, `NO_CITATION`) — no
-    # allowance for an uncited "connective" line, found to be a real
-    # injection-resistance gap while this phase was built.
+    # General rule or explanation with a citation to its supporting passage.
     CONTENT = "content"
-    # A restatement of the calculator's trace, marked `[calc]` instead of a
-    # numeric citation. Its numbers must come from the computation, not a
-    # passage.
+    # Only the calculator may supply labelled amounts.
     COMPUTATION = "computation"
-    # A line applying a cited rule to the person's own facts, marked
-    # `[fact]` alongside its `[n]` citation(s). Its numbers may come from the
-    # cited unit or from the person's stated/inferred facts — unlike CONTENT,
-    # which may never use a user figure. Gated against the reasoning
-    # analysis: it cannot state a positive conclusion when the condition it
-    # cites is `unknown`, `not_satisfied` or `ambiguous` (verifier.py).
+    # A personal conclusion needs verified conditions, with or without [fact].
     APPLICATION = "application"
-    # "The Act does not deal with X." Carries no citation at all — gated
-    # harder for exactly that reason (see verifier.py).
+    # Classified for rejection. Retrieval cannot prove that the Act is silent.
     NO_BASIS = "no_basis"
     # "This can't yet be determined because …" — unlike NO_BASIS, this cites
     # the `[n]` of the specific condition the reasoning analysis marked
@@ -73,10 +55,7 @@ class ClaimType(StrEnum):
     # any equation it shows must add up (verifier.py). Never counts towards
     # the evidence gate on its own.
     EXAMPLE = "example"
-    # "Keep the e-verification acknowledgement [guide]".
-    # General process guidance, not from the Act: no citation, no figure, no
-    # provision, no tax-treatment word (verifier.py). Never grounded, never
-    # satisfies the evidence gate, and rendered in a box labelled as such.
+    # Classified for rejection until procedural sources can be verified.
     GUIDANCE = "guidance"
 
 
@@ -152,6 +131,24 @@ def line_body(text: str) -> str:
     return _BULLET.sub("", strip_list_number(text))
 
 
+_PERSONAL_DECISION = re.compile(
+    r"\byou(?:['’]re|\s+are|\s+aren['’]t)?\s+(?:(?:do|did|will|would)\s+)?"
+    r"(?:(?:not|don['’]t|definitely|also|still|fully|now|clearly|no longer)\s+)*"
+    r"(?:qualif\w*|eligible|ineligible|entitled|allowed|permitted|exempt|liable|"
+    r"meet|satisfy|can(?:not|['’]t)?|may|must|should|need to|have to|owe|get)\b"
+    r"|\byour\s+[^.?!]{0,60}\b(?:qualif\w*|eligible|ineligible|allowed|disallowed|"
+    r"deductible|taxable|exempt|approved|denied)\b"
+    r"|\b(?:applies|does not apply|is available)\s+to you\b"
+    r"|\b(?:eligible|available|allowed|deductible|exempt)\s+(?:for you|in your case)\b"
+    r"|^(?:yes|no)[,!. –—-]|^(?:claim|deduct|choose|use|opt for)\s+",
+    re.IGNORECASE,
+)
+
+
+def personal_decision(text: str) -> bool:
+    return bool(_PERSONAL_DECISION.search(line_body(text).replace("*", "")))
+
+
 def classify_line(text: str) -> ClaimType:
     if _HEADING.match(text):
         return ClaimType.HEADING
@@ -172,7 +169,7 @@ def classify_line(text: str) -> ClaimType:
         return ClaimType.EXAMPLE
     if CALC_MARKER in text:
         return ClaimType.COMPUTATION
-    if FACT_MARKER in text:
+    if FACT_MARKER in text or personal_decision(text):
         return ClaimType.APPLICATION
     return ClaimType.CONTENT
 

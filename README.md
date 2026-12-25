@@ -52,13 +52,14 @@ flowchart LR
   reranked, plus a citation shortcut for provisions the user names and a
   statutory-term bridge for lay vocabulary. Each vendor step has a measured
   fallback (BM25 alone; fusion order).
-- **Generation** writes one line per claim, citing evidence by `[n]`. A
-  plain-Python verifier checks every line (markers resolve, every number
-  appears in a cited passage, no modal reversal, application lines agree with
-  the validated analysis) before it is released. Failing lines get one
-  batched repair, then are withheld.
-- **Arithmetic** is never done by the model: the calculator works in
-  `Decimal` from rates that each carry a verbatim quote from the Act.
+- **Generation** checks each claim against its numbered sources. Personal
+  decisions require supporting facts and conditions. Unverified filing
+  instructions are withheld. A missing part gets one further search, and
+  the saved reply keeps the supported answer and any remaining gap.
+- **Arithmetic** uses `Decimal` and sourced rates. Chat and the calculation
+  panel share labels and amounts. Current estimates exclude surcharge and
+  health and education cess, so the final balance and refund stay hidden.
+  See the [answer checks and examples](docs/SAFETY_POLICY.md#phase-1-answer-checks).
 
 ## Results
 

@@ -34,7 +34,7 @@ function ThreadView({ threadId }: { threadId: string }) {
   // The live turn stream's side effects, lifted out of the composer so the
   // computation panel survives after the transcript clears for the next
   // question.
-  const [computation, setComputation] = useState<ComputationSummary | null>(null);
+  const [computation, setComputation] = useState<ComputationSummary | null>();
   const [question, setQuestion] = useState("");
   const [railOpen, setRailOpen] = useState(false);
   const [selectedCitation, setSelectedCitation] = useState<ClickedCitation | null>(null);
@@ -169,7 +169,11 @@ function ThreadView({ threadId }: { threadId: string }) {
       <ContextRail
         open={railOpen}
         onOpenChange={setRailOpen}
-        computation={<ComputationPanel computation={computation} />}
+        computation={
+          <ComputationPanel computation={
+            computation === undefined ? state.messages.at(-1)?.computation ?? null : computation
+          } />
+        }
       />
       <CitationDialog
         citation={selectedCitation}

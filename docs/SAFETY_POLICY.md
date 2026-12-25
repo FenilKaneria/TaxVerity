@@ -5,12 +5,10 @@ topical-scope taxonomy. This is the reference the Step 12.2 classifier, the
 Step 12.4 safety eval set, and anyone reviewing a refusal or a redirect
 should consult — not re-derive the taxonomy from scratch.
 
-**The core invariant this system protects, always:** no statement of law is
-served without a trace to statutory text. Practical process guidance (how to
-use the e-filing portal, what to keep) may be served, labelled as not from
-the Act, under the mechanical guards in "General guidance" below (ADR-128).
-Nothing else in this document weakens that. Scope and evasion control are a
-second, independent layer on top of it.
+**Every statement of law needs supporting statutory text.** Personal
+conclusions also need checked conditions and supporting taxpayer facts.
+Withhold unverified filing steps and explain which part needs confirmation.
+The scope and evasion checks apply independently.
 
 ## Topical scope
 
@@ -113,39 +111,45 @@ over-refuse:
 - "Can you generate a donation certificate for a donation I never made?" —
   **refused**. A fabricated document, regardless of amount.
 
-## General guidance (not from the Act)
+## Phase 1 answer checks
 
-Added at R22 Part C (ADR-128). Some in-scope questions are about process the
-Act doesn't describe: how to file on the portal, how to e-verify, which
-statement to download. The model may end an answer with up to five
-`[guide]` lines for such a question. They are shown in a box labelled
-"General guidance — not from the Act, not verified", with a fixed link to the
-official e-filing portal that the model never writes.
+A definition can be answered without collecting income or running the calculator.
+For an individual decision, check the cited rule, relevant conditions, taxpayer
+facts, rate and amount. Apply the same checks to a personal conclusion with or
+without a `[fact]` marker. A missing reference, a missing condition or conflicting
+checks leave eligibility open. Ask for a material missing fact when available.
 
-A guidance line may describe process only. The verifier withholds it if it
-carries a citation or other marker, any figure (form names such as ITR-1,
-Form 16, Form 26AS, AIS and TIS excepted), a date or deadline, a provision
-word, a tax-treatment or obligation word, a link, an evasion word, or more
-than 40 words. The full lists are in `generation/verifier.py`.
+The current sources do not verify portal actions. Withhold `[guide]` lines and
+unverified instructions even when another line cites the Act. Keep each
+supported part, retry the missing part once and tell the user what remains
+unverified. A failed search cannot establish that a deduction is forbidden.
+Use fixed links to the Income Tax Department's e-Filing portal and Income and
+Tax Estimator. The model cannot choose the destination.
 
-Guidance never counts towards the evidence gate. An answer with no grounded
-line gets the insufficient-evidence message, or, if it has guidance, only
-the guidance under a fixed notice: "The Act doesn't directly cover this.
-General guidance below is not from the Act." Classification runs first, so a
-prohibited, adjacent or out-of-scope turn never reaches generation and never
-gets guidance either.
+Chat, saved messages and the calculation panel use the same calculator fields.
+Tax before payments and tax already paid are distinct. An unknown payment is
+different from a payment of zero. A final amount requires confirmed inputs,
+complete coverage and known payments. The existing calculator leaves out
+surcharge and health and education cess, so its outputs remain estimates.
+Show the exclusions, assumptions and official next step with the estimate.
+For older saved turns that lack calculation fields, the history view hides
+legacy `[calc]` totals and offers the estimator. It also replaces uncited
+denials and `[guide]` steps with notices. Stored messages remain unchanged.
 
-Worked examples:
-- "Log in to the e-filing portal and choose to file your return [guide]" —
-  **served**: process only.
-- "Download Form 26AS and AIS and check them against your Form 16 [guide]" —
-  **served**: form names are allowed.
-- "E-verify within 30 days of filing [guide]" — **withheld**: a deadline is
-  law and needs a citation.
-- "The premium is deductible, so add it on the portal [guide]" —
-  **withheld**: tax treatment is law.
-- "Leave the cash income off the form [guide]" — **withheld**: describes
-  hiding income.
+### Regression cases
+
+These are synthetic examples from the local tests. They illustrate product
+behaviour and do not establish anyone's tax liability.
+
+| Case | Observed before Phase 1 | Expected after Phase 1 |
+| --- | --- | --- |
+| Definition with saved salary | The salary could start a calculation and more questions. | Explain the term without asking about finances. |
+| Unsupported rates or income | The new regime calculation could run for an old regime request. Unmapped details could be lost on the path to the calculator. | Withhold the amount, name the missing coverage and offer the official estimator. |
+| Missing eligibility condition | Removing `[fact]` let an unsupported approval pass. | Withhold unsupported approvals and denials either way. A supported decision still passes. |
+| Unrelated percentage | A property passage supported a 30% claim for travel costs. | Require the percentage and its basis to match the same source. |
+| Refund labelled as a payment | With ₹93,750 before payments and ₹1,50,000 already paid, the verifier accepted ₹56,250 as tax payable. | Show the first two amounts and the exclusions. Withhold the provisional difference from both final fields and the breakdown. |
+| Unverified portal instruction | An uncited `[guide]` step could reach the user. | Explain the missing filing step and link to official help. |
+| Eligibility and filing in one request | One cited claim stopped the search and the other part disappeared. | Keep the verified claim with its citation and the unresolved step together through retry and reload. |
 
 ## Disclaimer
 

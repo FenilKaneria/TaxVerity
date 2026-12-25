@@ -3,18 +3,35 @@ import type { ComputationSummary } from "@/lib/sse";
 import { cn } from "@/lib/utils";
 
 export function ComputationPanel({ computation }: { computation: ComputationSummary | null }) {
-  if (!computation) return null;
+  // Older API responses only labelled a pre-payment amount as "payable".
+  if (!computation?.tax_before_payments) return null;
+  const totals = [
+    ["Tax before payments", computation.tax_before_payments],
+    ["Tax already paid", computation.tax_paid],
+    ["Balance due", computation.limitations ? null : computation.balance_due],
+    ["Refund", computation.limitations ? null : computation.refund],
+  ];
   const rows = parseComputationTrace(computation.trace);
 
   return (
     <section className="border-b border-border p-4">
       <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-        Computation audit
+        New regime {computation.limitations ? "estimate" : "calculation"}
       </h2>
-      <div className="mt-2 flex items-baseline justify-between">
-        <span className="text-sm text-muted-foreground">Tax year {computation.tax_year}</span>
-        <span className="font-tabular text-lg text-foreground">₹{computation.payable}</span>
-      </div>
+      <p className="mt-1 text-sm text-muted-foreground">Tax year {computation.tax_year}</p>
+      {computation.limitations && (
+        <p className="my-3 rounded-md border border-border bg-muted p-3 text-sm">
+          {computation.limitations}
+        </p>
+      )}
+      <dl className="mt-3 space-y-1.5 text-sm">
+        {totals.map(([label, amount]) => amount != null && (
+          <div key={label} className="flex flex-wrap items-baseline justify-between gap-1">
+            <dt>{label}</dt>
+            <dd className="font-tabular font-medium">₹{amount}</dd>
+          </div>
+        ))}
+      </dl>
       <table className="mt-3 w-full border-collapse text-sm">
         <tbody>
           {rows.map((row, i) => (

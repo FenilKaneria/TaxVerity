@@ -196,6 +196,8 @@ def _scope_branch(state: GraphState) -> list[str]:
 def _retry_branch(state: GraphState) -> str:
     if state.get("retried"):
         return "finalize"
+    if state.get("gaps"):
+        return "retry"
     if served_grounded_claims(state.get("events", [])) > 0:
         return "finalize"
     return "retry"

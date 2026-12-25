@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 
 from taxverity.api.deps import current_user, get_conn
 from taxverity.api.errors import invalid_request, not_found
+from taxverity.calculator.presentation import ComputationSummary
 from taxverity.facts import FactField
 from taxverity.memory.fact_state import (
     apply_user_edit,
@@ -71,6 +72,7 @@ class MessageOut(BaseModel):
     clarify_questions: list[str] = []
     trace: list[TraceEntryOut] = []
     structured: bool = False
+    computation: ComputationSummary | None = None
     created_at: datetime
 
 
@@ -185,6 +187,7 @@ def list_messages_route(
                 for entry in dict(message.payload).get("trace", [])
             ],
             structured=bool(dict(message.payload).get("structured", False)),
+            computation=message.payload.get("computation"),
             created_at=message.created_at,
         )
         for message in messages

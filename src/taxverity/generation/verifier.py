@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Iterator
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from taxverity.calculator.presentation import calculation_lines, summarize
 from taxverity.calculator.scope import Computation
 from taxverity.corpus.loader import normalise
 from taxverity.corpus.nodes import NodePath
-from taxverity.facts import FactStatus, UserFacts
+from taxverity.facts import FactField, FactStatus, UserFacts
 from taxverity.generation.claims import (
     CALC_MARKER,
     EXAMPLE_MARKER,
@@ -21,12 +22,12 @@ from taxverity.generation.claims import (
     FACT_MARKER,
     GUIDE_MARKER,
     MARKER,
-    NO_BASIS_OPENERS,
     UNKNOWN_OPENERS,
     Citation,
     Claim,
     ClaimType,
     line_body,
+    personal_decision,
     strip_list_number,
     strip_non_citation_markers,
 )
@@ -40,7 +41,7 @@ from taxverity.retrieval.evidence import EvidencePack, EvidenceUnit
 if TYPE_CHECKING:
     from taxverity.reasoning.validate import ValidatedAnalysis
 
-VERIFIER_STAGE_VERSION = 9
+VERIFIER_STAGE_VERSION = 11
 
 _CITATION_PREFIX = re.compile(r"^(?:sections?|sec\.?|s\.|u/s\.?)\s*", re.IGNORECASE)
 _SPACE_BEFORE_BRACKET = re.compile(r"\s+\(")
@@ -97,6 +98,15 @@ _DENIAL = re.compile(
     r"such|need|liability)\b|\bnot (?:required|liable|applicable|covered|"
     r"mentioned|stated|imposed|deductible|taxable)\b",
     re.IGNORECASE,
+)
+# A ceiling restricts the amount. It cannot establish that a benefit is forbidden.
+_CEILING = re.compile(
+    r"\b(?:shall|can|may|must|does) ?not exceed\b|\bnot more than\b", re.I
+)
+_SILENCE = re.compile(
+    r"\b(?:act is silent|nothing in the act|the act does not (?:deal with|mention|address|cover)|"
+    r"no (?:such )?provision (?:exists|in the act))\b",
+    re.I,
 )
 _AFFIRMATIVE_MODAL = re.compile(
     r"\b(you (?:can|may|are entitled|should|must)|is allowed|is deductible|"
@@ -177,21 +187,37 @@ _STATED_AMOUNT = re.compile(
     r"\bRs\.?\s*\d|₹\s*\d|\d\s*(?:%|per cent)|\b(?:lakh|crore) rupees\b",
     re.IGNORECASE,
 )
-# Words naming an online system. The Act sets who files and by
-# when, not how a website works, so a cited line using one of these words is
-# withheld unless a passage it cites uses the same word. A no_basis line
-# ("The Act does not describe the portal") cites nothing and is not checked.
+# Until verified portal manuals are available, a statute mentioning a portal
+# is not evidence for a particular button, menu or authentication method.
+_PORTAL_ACTION = re.compile(
+    r"\b(?:click|tap|press|log\s*in|sign\s*in|navigate|select|open the|"
+    r"upload|download|otp|net\s*banking|button|drop[- ]?down|menu|dashboard|"
+    r"e[-‐‑– ]?verify|enter .{0,40}(?:field|form|box|schedule|tab))\b",
+    re.I,
+)
+_PERSONAL_TOTAL = re.compile(
+    r"\b(?:you(?:['’]ll| will| must| have to| need to)? (?:owe|get back|(?:get|receive) a refund)|"
+    r"you (?:will |must |need to )?pay\s*(?:₹|rs\.?|\d)|"
+    r"your (?:final |total |net |income[- ]?)?(?:tax|refund|balance) (?:is|comes|will|due|payable)|"
+    r"(?:tax payable|tax owed|balance (?:due|payable)|refund (?:due|amount)|"
+    r"tax due|net tax|final tax|total tax|tax already paid|tax before payments|"
+    r"refund|tax to pay|amount (?:due|payable|you owe))\s*(?:is\b|of\b|=|:|₹|\d)|"
+    r"tax\s*[:=]\s*(?:₹|rs\.?|\d)|(?:payable|refundable|owed) by you\b)",
+    re.I,
+)
+_NEGATIVE_DECISION = re.compile(
+    r"\b(?:ineligible|disallowed|denied|not (?:eligible|entitled|allowed|permitted|exempt)|"
+    r"no longer qualify|no[,!.])",
+    re.I,
+)
+
 _ONLINE_PROCEDURE = re.compile(
     r"\b(?:portal|website|web site|log ?in|sign in|click|app|online|"
     r"e[-‐‑–]?filing|upload|download|otp|net ?banking)\b",
     re.IGNORECASE,
 )
 
-# What a GUIDANCE line may never contain. Guidance is
-# served without a citation, so it may describe process (where to file, what
-# to keep, how to e-verify) but never state law: no figure, date, provision,
-# tax treatment or obligation. A blocklist can only withhold, never serve, so
-# a word it over-catches costs one line, never correctness.
+# Keep detailed diagnostics for legacy guidance. It is never released.
 GUIDANCE_MAX_WORDS = 40
 # Form and statement names carry digits but state no figure. Stripped before
 # the figure check; any other digit withholds the line.
@@ -286,6 +312,10 @@ class Verdict:
         return not self.findings
 
 
+def unverified_instruction(text: str) -> bool:
+    return bool(_PORTAL_ACTION.search(text) or _URL.search(text))
+
+
 class Verifier:
     def __init__(
         self,
@@ -294,6 +324,7 @@ class Verifier:
         question: str = "",
         facts: UserFacts | None = None,
         computation: Computation | None = None,
+        assumed_nil: Sequence[FactField] = (),
         analysis: ValidatedAnalysis | None = None,
     ) -> None:
         self._units: dict[int, EvidenceUnit] = dict(enumerate(pack.units, start=1))
@@ -306,24 +337,50 @@ class Verifier:
             if unit.chunk.section_number is not None:
                 sections.setdefault(unit.chunk.section_number, []).append(number)
         self.section_markers = {k: tuple(v) for k, v in sections.items()}
-        self._computation = computation
-        self._user_numbers = numbers_in(question) | _fact_numbers(facts)
-        self._computation_numbers = (
-            _computation_numbers(computation)
-            if computation is not None
-            else frozenset()
+        self._calculator_lines = (
+            set(calculation_lines(summarize(computation, assumed_nil)))
+            if computation
+            else set()
         )
+        # A number typed in a question may be a suggestion or even a made-up rate.
+        self._user_numbers = _fact_numbers(facts)
+        self._question = question
         self._condition_status: dict[str, CheckStatus] = {}
         self._condition_ids_by_marker: dict[int, set[str]] = {}
+        self._rule_text: dict[int, list[str]] = {}
+        confirmed = (
+            {
+                fact.field.value
+                for fact in facts.facts
+                if fact.status in (FactStatus.STATED, FactStatus.INFERRED)
+            }
+            if facts
+            else set()
+        )
         if analysis is not None:
             for rule in analysis.legal_rules:
+                for marker in rule.markers:
+                    self._rule_text.setdefault(marker, []).append(
+                        " ".join((rule.rule, *rule.limits))
+                    )
                 for condition in rule.conditions:
-                    for marker in condition.markers or rule.markers:
+                    # Citing the parent rule must not bypass a separately cited condition.
+                    for marker in (*rule.markers, *condition.markers):
                         self._condition_ids_by_marker.setdefault(marker, set()).add(
                             condition.id
                         )
             for check in analysis.applicability:
-                self._condition_status[check.condition_id] = check.status
+                status = check.status
+                # Open-ended facts were checked in reasoning.validate. Closed
+                # fields must also be present in the current calculator facts.
+                refs = {ref.strip().casefold() for ref in check.fact_refs}
+                if (
+                    check.condition_id in self._condition_status
+                    or not refs
+                    or not refs <= (confirmed | analysis.situation_refs)
+                ):
+                    status = CheckStatus.UNKNOWN
+                self._condition_status[check.condition_id] = status
 
     def vague_figure(self, line: str) -> bool:
         """A line that talks about an amount, rate or limit only as "the limit" or "the
@@ -365,7 +422,55 @@ class Verifier:
                 Violation.UNKNOWN_MARKER, f"[{unknown[0]}] is not a marker"
             )
             return dataclasses.replace(verdict, findings=(finding, *verdict.findings))
-        return self._verify_by_type(claim)
+        verdict = self._verify_by_type(claim)
+        if claim.type not in (ClaimType.COMPUTATION, ClaimType.GUIDANCE):
+            body = MARKER.sub("", strip_non_citation_markers(claim.text))
+            extra = []
+            if _PERSONAL_TOTAL.search(body):
+                extra.append(
+                    Finding(
+                        Violation.UNSUPPORTED_NUMBER,
+                        "personal tax totals come only from the calculator",
+                    )
+                )
+            if unverified_instruction(body):
+                extra.append(
+                    Finding(
+                        Violation.OFF_ACT_PROCEDURE,
+                        "unverified portal instruction or link",
+                    )
+                )
+            if claim.type is ClaimType.EXAMPLE and personal_decision(body):
+                extra.append(
+                    Finding(
+                        Violation.UNSUPPORTED_APPLICATION,
+                        "an example cannot confirm eligibility",
+                    )
+                )
+            if claim.type is ClaimType.UNKNOWN and personal_decision(body):
+                extra.append(
+                    Finding(
+                        Violation.MALFORMED_UNKNOWN,
+                        "uncertainty cannot assert eligibility",
+                    )
+                )
+            units = [
+                self._units[c.marker]
+                for c in verdict.claim.citations
+                if c.marker in self._units
+            ]
+            if units and not _rates_match(body, units):
+                extra.append(
+                    Finding(
+                        Violation.UNSUPPORTED_NUMBER,
+                        "rate and subject must match the same source",
+                    )
+                )
+            if extra:
+                return dataclasses.replace(
+                    verdict, findings=(*verdict.findings, *extra)
+                )
+        return verdict
 
     def _verify_by_type(self, claim: Claim) -> Verdict:
         if claim.type is ClaimType.HEADING:
@@ -376,17 +481,14 @@ class Verifier:
             return self._verify_unknown(claim)
         if claim.type is ClaimType.COMPUTATION:
             return self._verify_computation(claim)
-        if claim.type is ClaimType.APPLICATION:
-            return self._verify_application(claim)
         if claim.type is ClaimType.EXAMPLE:
             return self._verify_example(claim)
         if claim.type is ClaimType.GUIDANCE:
             return self._verify_guidance(claim)
-        return self._verify_content(claim)
+        return self._verify_rule(claim)
 
     def _verify_guidance(self, claim: Claim) -> Verdict:
-        """The one served line with no source, so it may state nothing a source would be
-        needed for."""
+        """Retain specific diagnostics, even for a harmless-looking legacy step."""
         findings: list[Finding] = []
         text = claim.text.replace(GUIDE_MARKER, " ")
         if MARKER.search(text) or any(
@@ -426,6 +528,9 @@ class Verifier:
                     f"a guidance line runs past {GUIDANCE_MAX_WORDS} words",
                 )
             )
+        findings.append(
+            Finding(Violation.OFF_ACT_PROCEDURE, "unverified filing instruction")
+        )
         return Verdict(claim=claim, findings=tuple(findings))
 
     def _verify_example(self, claim: Claim) -> Verdict:
@@ -561,195 +666,176 @@ class Verifier:
 
     def _verify_heading(self, claim: Claim) -> Verdict:
         findings = []
-        if numbers_in(claim.text) or MARKER.search(claim.text):
+        if (
+            numbers_in(claim.text)
+            or MARKER.search(claim.text)
+            or _WORD_MARKER.search(claim.text)
+            or personal_decision(claim.text.lstrip("# "))
+            or _PORTAL_ACTION.search(claim.text)
+            or _PERSONAL_TOTAL.search(claim.text)
+            or _DENIAL.search(claim.text)
+        ):
             findings.append(
                 Finding(
                     Violation.MALFORMED_HEADING,
-                    "a heading carries a figure or citation",
+                    "a heading must be a plain label",
                 )
             )
         return Verdict(claim=claim, findings=tuple(findings))
 
     def _verify_no_basis(self, claim: Claim) -> Verdict:
-        findings = []
-        if MARKER.search(claim.text):
-            findings.append(
-                Finding(Violation.MALFORMED_NO_BASIS, "a no_basis claim cites evidence")
+        return Verdict(
+            claim,
+            (
+                Finding(
+                    Violation.MALFORMED_NO_BASIS,
+                    "absence of evidence cannot establish that the Act is silent or forbids this",
+                ),
+            ),
+        )
+
+    def _verify_computation(self, claim: Claim) -> Verdict:
+        if not self.has_computation:
+            return Verdict(
+                claim,
+                (Finding(Violation.NO_COMPUTATION, "no computation was provided"),),
             )
-        if numbers_in(claim.text):
+        if claim.text not in self._calculator_lines:
+            return Verdict(
+                claim,
+                (
+                    Finding(
+                        Violation.UNSUPPORTED_NUMBER,
+                        "only calculator-labelled amounts can be shown",
+                    ),
+                ),
+            )
+        return Verdict(claim, ())
+
+    def _verify_rule(self, claim: Claim) -> Verdict:
+        findings: list[Finding] = []
+        markers = [int(m) for m in MARKER.findall(claim.text)]
+        units = [self._units[m] for m in markers if m in self._units]
+        citations = tuple(
+            Citation(
+                marker=m, path=self._units[m].citation, quote=_excerpt(self._units[m])
+            )
+            for m in markers
+            if m in self._units
+        )
+        if not markers:
+            findings.append(Finding(Violation.NO_CITATION, "cites nothing"))
+        if len(markers) != len(units):
+            findings.append(
+                Finding(Violation.MARKER_NOT_IN_EVIDENCE, "unknown passage number")
+            )
+
+        text = MARKER.sub("", strip_non_citation_markers(claim.text))
+        law = set().union(*(ground_numbers(unit) for unit in units))
+        decision = personal_decision(text)
+        application = claim.type is ClaimType.APPLICATION or decision
+        allowed = law | self._user_numbers if application else law
+        unsupported = (numbers_in(text) - allowed) | (
+            (_legal_numbers(text) | _provision_numbers(text)) - law
+        )
+        if unsupported:
+            findings.append(_unsupported_finding(sorted(unsupported)))
+        if _names_an_unsourced_online_step(text, units):
+            findings.append(
+                Finding(Violation.OFF_ACT_PROCEDURE, "unverified portal instruction")
+            )
+        if _denies_from_a_partial_passage(text, units):
             findings.append(
                 Finding(
-                    Violation.MALFORMED_NO_BASIS, "a no_basis claim states a number"
+                    Violation.PARTIAL_PASSAGE_DENIAL,
+                    "a partial source cannot prove a denial",
                 )
             )
-        if not line_body(claim.text).startswith(NO_BASIS_OPENERS):
+        if units and _asserts_the_opposite_of_its_source(text, units):
+            findings.append(
+                Finding(
+                    Violation.MODAL_MISMATCH, "the source contradicts this conclusion"
+                )
+            )
+
+        if _SILENCE.search(text):
             findings.append(
                 Finding(
                     Violation.MALFORMED_NO_BASIS,
-                    "a no_basis claim must open by naming the Act's silence",
+                    "a retrieved passage cannot establish silence",
                 )
             )
-        return Verdict(claim=claim, findings=tuple(findings))
-
-    def _verify_computation(self, claim: Claim) -> Verdict:
-        findings = []
-        if self._computation is None:
-            findings.append(
-                Finding(Violation.NO_COMPUTATION, "no computation was provided")
-            )
-        allowed = self._computation_numbers | self._user_numbers
-        text = claim.text.replace(CALC_MARKER, "")
-        unsupported = sorted(numbers_in(text) - allowed)
-        if unsupported:
-            findings.append(_unsupported_finding(unsupported))
-        return Verdict(claim=claim, findings=tuple(findings))
-
-    def _verify_content(self, claim: Claim) -> Verdict:
-        findings: list[Finding] = []
-        citations: list[Citation] = []
-        allowed: set[Decimal] = set()
-        markers = [int(m) for m in MARKER.findall(claim.text)]
-
-        for marker in markers:
-            unit = self._units.get(marker)
-            if unit is None:
-                findings.append(
-                    Finding(
-                        Violation.MARKER_NOT_IN_EVIDENCE,
-                        f"[{marker}] does not name any passage shown",
-                    )
-                )
-                continue
-            citations.append(
-                Citation(marker=marker, path=unit.citation, quote=_excerpt(unit))
-            )
-            allowed |= ground_numbers(unit)
-
-        if not markers:
-            findings.append(Finding(Violation.NO_CITATION, "cites nothing"))
-
-        # `[n]` marker brackets are citation syntax, not a stated figure — the
-        # digit inside one must never be read as a number the sentence itself
-        # asserts (and then have to "find a source" for).
-        unsupported = sorted(numbers_in(MARKER.sub("", claim.text)) - allowed)
-        if unsupported:
-            findings.append(_unsupported_finding(unsupported))
-
-        cited_units = [self._units[m] for m in markers if m in self._units]
-        if _names_an_unsourced_online_step(claim.text, cited_units):
-            findings.append(
-                Finding(
-                    Violation.OFF_ACT_PROCEDURE,
-                    "describes a website or portal step no cited passage mentions",
-                )
-            )
-        if _denies_from_a_partial_passage(claim.text, cited_units):
-            findings.append(
-                Finding(
-                    Violation.PARTIAL_PASSAGE_DENIAL,
-                    "says what the Act does not require, citing a passage shown only in part",
-                )
-            )
-        if cited_units and _asserts_the_opposite_of_its_source(claim.text, cited_units):
-            findings.append(
-                Finding(
-                    Violation.MODAL_MISMATCH,
-                    "the cited passage says this is not allowed, but the claim asserts it is",
-                )
-            )
-
-        return Verdict(
-            claim=claim.model_copy(update={"citations": tuple(citations)}),
-            findings=tuple(findings),
-        )
-
-    def _verify_application(self, claim: Claim) -> Verdict:
-        findings: list[Finding] = []
-        citations: list[Citation] = []
-        allowed: set[Decimal] = set(self._user_numbers)
-        markers = [int(m) for m in MARKER.findall(claim.text)]
-
-        for marker in markers:
-            unit = self._units.get(marker)
-            if unit is None:
-                findings.append(
-                    Finding(
-                        Violation.MARKER_NOT_IN_EVIDENCE,
-                        f"[{marker}] does not name any passage shown",
-                    )
-                )
-                continue
-            citations.append(
-                Citation(marker=marker, path=unit.citation, quote=_excerpt(unit))
-            )
-            allowed |= ground_numbers(unit)
-
-        if not markers:
-            findings.append(Finding(Violation.NO_CITATION, "cites nothing"))
-
-        text = MARKER.sub("", claim.text.replace(FACT_MARKER, ""))
-        unsupported = sorted(numbers_in(text) - allowed)
-        if unsupported:
-            findings.append(_unsupported_finding(unsupported))
-
-        cited_units = [self._units[m] for m in markers if m in self._units]
-        # A person's own figures may ground an application line, but a
-        # provision number never comes from the person: "section 999" typed
-        # into the question must not ground through `_user_numbers`.
-        from_law: set[Decimal] = set()
-        for unit in cited_units:
-            from_law |= ground_numbers(unit)
-        unsourced_provisions = sorted(_provision_numbers(text) - from_law)
-        if unsourced_provisions:
-            findings.append(_unsupported_finding(unsourced_provisions))
-
-        if _names_an_unsourced_online_step(claim.text, cited_units):
-            findings.append(
-                Finding(
-                    Violation.OFF_ACT_PROCEDURE,
-                    "describes a website or portal step no cited passage mentions",
-                )
-            )
-        if _denies_from_a_partial_passage(claim.text, cited_units):
-            findings.append(
-                Finding(
-                    Violation.PARTIAL_PASSAGE_DENIAL,
-                    "says what the Act does not require, citing a passage shown only in part",
-                )
-            )
-        if cited_units and _asserts_the_opposite_of_its_source(claim.text, cited_units):
-            findings.append(
-                Finding(
-                    Violation.MODAL_MISMATCH,
-                    "the cited passage says this is not allowed, but the claim asserts it is",
-                )
-            )
-
-        if _affirms(claim.text):
-            unresolved = {
-                condition_id
-                for marker in markers
-                for condition_id in self._condition_ids_by_marker.get(marker, ())
-                if self._condition_status.get(condition_id)
-                in (
-                    CheckStatus.UNKNOWN,
-                    CheckStatus.NOT_SATISFIED,
-                    CheckStatus.AMBIGUOUS,
-                )
+        negative = bool(_DENIAL.search(text) or _NEGATIVE_DECISION.search(text))
+        if decision or (application and (_affirms(text) or negative)):
+            governing = set(self._rule_text).intersection(markers)
+            ids = {
+                c for m in governing for c in self._condition_ids_by_marker.get(m, ())
             }
-            if unresolved:
+            # An extra citation cannot supply a different benefit, rate or cap.
+            rules = [rule for marker in governing for rule in self._rule_text[marker]]
+            rule_numbers = set().union(*(numbers_in(rule) for rule in rules))
+            amounts = numbers_in(text) - _provision_numbers(text) - self._user_numbers
+            # A salary or payment is not proof of an entitlement of that size.
+            benefit = re.search(
+                r"\b(?:deduct|claim|allowed|entitled to)\s+(?:up to\s+)?(₹|rs\.?|\d)",
+                text,
+                re.I,
+            )
+            if benefit:
+                amounts |= numbers_in(text[benefit.start(1) :].split(" of ")[0])
+            if self._question.count("?") <= 1 and not any(
+                topic.search(text) for topic in _SUBJECTS
+            ):
+                if not _matching_subject(self._question, units):
+                    findings.append(
+                        Finding(
+                            Violation.UNSUPPORTED_APPLICATION,
+                            "the cited rule does not cover the requested subject",
+                        )
+                    )
+            if (
+                not amounts <= rule_numbers
+                or not _rates(text) <= set().union(*(_rates(r) for r in rules))
+                or not _matching_subject(
+                    text, [self._units[m] for m in governing if m in self._units]
+                )
+            ):
                 findings.append(
                     Finding(
                         Violation.UNSUPPORTED_APPLICATION,
-                        "condition(s) "
-                        + ", ".join(sorted(unresolved))
-                        + " are not satisfied, so this cannot state a positive conclusion",
+                        "the amount or subject is outside the checked rule",
                     )
                 )
+            statuses = {self._condition_status.get(c, CheckStatus.UNKNOWN) for c in ids}
+            expected = CheckStatus.NOT_SATISFIED if negative else CheckStatus.SATISFIED
+            if (
+                not governing
+                or expected not in statuses
+                or statuses - {CheckStatus.SATISFIED, CheckStatus.NOT_SATISFIED}
+                or (not negative and CheckStatus.NOT_SATISFIED in statuses)
+            ):
+                findings.append(
+                    Finding(
+                        Violation.UNSUPPORTED_APPLICATION,
+                        "the cited rule and confirmed facts do not establish this personal conclusion",
+                    )
+                )
+        elif negative and not any(_supports_denial(text, u.text) for u in units):
+            findings.append(
+                Finding(
+                    Violation.MODAL_MISMATCH, "the citation does not establish a denial"
+                )
+            )
 
+        if units and not _matching_subject(text, units):
+            findings.append(
+                Finding(
+                    Violation.UNSUPPORTED_APPLICATION,
+                    "the cited rule concerns a different subject",
+                )
+            )
         return Verdict(
-            claim=claim.model_copy(update={"citations": tuple(citations)}),
-            findings=tuple(findings),
+            claim.model_copy(update={"citations": citations}), tuple(findings)
         )
 
     def _verify_unknown(self, claim: Claim) -> Verdict:
@@ -957,6 +1043,78 @@ def ground_numbers(unit: EvidenceUnit) -> frozenset[Decimal]:
     return numbers
 
 
+# Match the subject of a rate in the passage that actually states it.
+# A second citation cannot lend an unrelated expense the first one's rate.
+_SUBJECTS = tuple(
+    re.compile(pattern, re.I)
+    for pattern in (
+        r"\b(?:travell?ing|travel|journey|tour|transport|conveyance|airfare|fare)\b",
+        r"\b(?:property|house|home|housing|annual value|flat)\b",
+        r"\b(?:medical|hospital|health|treatment)\b",
+        r"\b(?:education|tuition|school)\b",
+        r"\b(?:insurance|premium)\b",
+        r"\b(?:donations?|charity|charitable)\b",
+        r"\b(?:shares?|stocks?|capital gains?)\b",
+        r"\b(?:crypto\w*|virtual digital assets?)\b",
+        r"\b(?:business|profession|freelanc\w*)\b",
+    )
+)
+
+
+def _source(unit: EvidenceUnit) -> str:
+    return " ".join([*(c.text for c in unit.context), unit.text])
+
+
+def _matching_subject(text: str, units: list[EvidenceUnit]) -> bool:
+    source = " ".join(_source(u) for u in units)
+    return all(not term.search(text) or term.search(source) for term in _SUBJECTS)
+
+
+def _rates(text: str) -> set[Decimal]:
+    rates = set()
+    for percent in _PERCENT.finditer(text):
+        raw = percent.group("digits") or percent.group("words")
+        rates.update(numbers_in(raw))
+        if not percent.group("digits"):
+            last = raw.split()[-1].lower()
+            if last in ("one", "zero") and not numbers_in(raw):
+                rates.add(Decimal(int(last == "one")))
+    return rates
+
+
+def _rate_bases_match(text: str, source: str, rate: Decimal) -> bool:
+    """Check the basis after 'X% of ...', including expenses outside our vocabulary."""
+    for match in _PERCENT.finditer(text):
+        if rate not in _rates(match.group()):
+            continue
+        basis = re.match(
+            r"\s+of\s+(?:(?:the|your|an?|their|its)\s+)?([a-z]+)\b",
+            text[match.end() :],
+            re.I,
+        )
+        if not basis or basis[1].lower() in {"it", "that", "this", "these", "those"}:
+            continue
+        word = basis[1].lower().rstrip("s")
+        if not re.search(rf"\b{re.escape(word)}s?\b", source, re.I):
+            return False
+    return True
+
+
+def _rates_match(text: str, units: list[EvidenceUnit]) -> bool:
+    for rate in _rates(text):
+        for unit in units:
+            source = _source(unit)
+            if rate not in _rates(source) and not (rate == 0 and _NIL.search(source)):
+                continue
+            if _matching_subject(text, [unit]) and _rate_bases_match(
+                text, source, rate
+            ):
+                break
+        else:
+            return False
+    return True
+
+
 def _names_an_unsourced_online_step(text: str, units: list[EvidenceUnit]) -> bool:
     sources = " ".join(
         [unit.text for unit in units]
@@ -973,6 +1131,12 @@ def _denies_from_a_partial_passage(text: str, units: list[EvidenceUnit]) -> bool
     return any(unit.excerpt is not None for unit in units) and bool(
         _DENIAL.search(normalise(text))
     )
+
+
+def _supports_denial(text: str, source: str) -> bool:
+    if not _CEILING.search(text):
+        source = _CEILING.sub("", source)
+    return bool(_DENIAL.search(source) or _NEGATIVE_MODAL.search(source))
 
 
 def _asserts_the_opposite_of_its_source(text: str, units: list[EvidenceUnit]) -> bool:
@@ -1080,31 +1244,3 @@ def _fact_numbers(facts: UserFacts | None) -> frozenset[Decimal]:
         elif isinstance(fact.value, str):
             numbers |= numbers_in(fact.value)
     return frozenset(numbers)
-
-
-def _computation_numbers(computation: Computation) -> frozenset[Decimal]:
-    """Every figure anywhere in the result, its provenance quotes included."""
-    numbers: set[Decimal] = set()
-    for value in _walk(computation):
-        if isinstance(value, bool):
-            continue
-        if isinstance(value, (Decimal, int)):
-            numbers.add(Decimal(value).normalize())
-        elif isinstance(value, str):
-            numbers |= numbers_in(value)
-    return frozenset(numbers)
-
-
-def _walk(value: object) -> Iterator[object]:
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        for field in dataclasses.fields(value):
-            yield from _walk(getattr(value, field.name))
-    elif isinstance(value, (tuple, list)):
-        for item in value:
-            yield from _walk(item)
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            yield from _walk(key)
-            yield from _walk(item)
-    else:
-        yield value

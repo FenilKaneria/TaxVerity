@@ -58,7 +58,11 @@ export interface TraceEntry {
 
 export interface ComputationSummary {
   tax_year: string;
-  payable: string;
+  tax_before_payments: string;
+  tax_paid: string | null;
+  balance_due: string | null;
+  refund: string | null;
+  limitations: string;
   trace: string;
 }
 
@@ -68,9 +72,7 @@ export interface FinalEvent {
   computation: ComputationSummary | null;
   citations: string[];
   disclaimer: string;
-  // The fixed/gated answer text (a refusal, the conversational reply, or the
-  // insufficient-evidence message) — null when the turn served claim events
-  // and the browser already rendered the answer from those. Advisor pivot.
+  // A fixed notice can also accompany a partially answered question.
   text?: string | null;
   // Provision paths the evidence pack actually held, when `text` names an
   // insufficient-evidence refusal — empty otherwise.

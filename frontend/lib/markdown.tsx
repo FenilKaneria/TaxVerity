@@ -18,10 +18,27 @@ const CALC_MARKER = "[calc]";
 const FACT_MARKER = "[fact]";
 const EXAMPLE_MARKER = "[eg]";
 const GUIDE_MARKER = "[guide]";
-// Fixed, never model-written: the guidance verifier withholds any
-// line carrying a link, so this is the only one the box ever shows.
+// Only these fixed resources can become links, including in historical messages.
 export const EFILING_PORTAL_URL = "https://www.incometax.gov.in/iec/foportal/";
-export const GUIDANCE_LABEL = "General guidance — not from the Act, not verified";
+const ESTIMATOR_URL = EFILING_PORTAL_URL + "help/all-topics/e-filing-services/income-and-tax-estimator-um";
+const OFFICIAL_RESOURCES = new Map([
+  ["e-Filing portal", EFILING_PORTAL_URL],
+  ["Income and Tax Estimator", ESTIMATOR_URL],
+]);
+
+export function OfficialHelpText({ text }: { text: string }) {
+  return text.split(/(e-Filing portal|Income and Tax Estimator)/).map((part, index) => {
+    const url = OFFICIAL_RESOURCES.get(part);
+    if (!url) return part;
+    return (
+      <a key={index} href={url} target="_blank" rel="noopener noreferrer"
+        className="text-seal underline underline-offset-2">
+        {part}<ExternalLink className="ml-1 inline size-3" />
+      </a>
+    );
+  });
+}
+
 const HEADING_RE = /^#{1,6}\s+\S/;
 const BULLET_RE = /^[-*•]\s+/;
 const LIST_NUMBER_RE = /^\d{1,2}[.)]\s+/;
@@ -197,6 +214,9 @@ function Inline({
   line: AnswerLine;
   onCiteClick?: (citation: ClickedCitation) => void;
 }) {
+  if (line.type === "content" && !CITATION_RE.test(line.text)) {
+    return <OfficialHelpText text={line.text} />;
+  }
   return <>{renderInline(stripPrefix(line.text, line.type), line.citations, onCiteClick)}</>;
 }
 
@@ -264,38 +284,15 @@ function BlockView({
           </div>
         </div>
       );
-    case "guidance": {
-      const List = block.lines.every((line) => lineForm(line.text) === "step") ? "ol" : "ul";
+    case "guidance":
+      // Older messages could contain unverified instructions. Keep the
+      // official destination available without replaying those instructions.
       return (
-        <section
-          aria-label={GUIDANCE_LABEL}
-          className="my-1 rounded-md border border-dashed border-border px-3 py-2 text-[16.5px] leading-relaxed text-foreground"
-        >
-          <p className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-            <Info className="size-3.5 shrink-0" />
-            {GUIDANCE_LABEL}
-          </p>
-          <List
-            className={`ml-5 space-y-1 marker:text-muted-foreground ${List === "ol" ? "list-decimal" : "list-disc"}`}
-          >
-            {block.lines.map((line, i) => (
-              <li key={i}>
-                <Inline line={line} onCiteClick={onCiteClick} />
-              </li>
-            ))}
-          </List>
-          <a
-            href={EFILING_PORTAL_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="mt-2 inline-flex items-center gap-1 text-xs text-seal hover:underline"
-          >
-            Official income-tax e-filing portal
-            <ExternalLink className="size-3" />
-          </a>
-        </section>
+        <p className="flex gap-2 text-sm text-muted-foreground">
+          <Info className="size-4 shrink-0" />
+          <span><OfficialHelpText text="I couldn’t verify these steps. Check the e-Filing portal for instructions." /></span>
+        </p>
       );
-    }
   }
 }
 
@@ -320,15 +317,37 @@ export function AnswerBlocks({
 export function MarkdownAnswer({
   content,
   citations,
+  hasCalculation = false,
   onCiteClick,
 }: {
   content: string;
   citations: MarkerCitation[];
+  hasCalculation?: boolean;
   onCiteClick?: (citation: ClickedCitation) => void;
 }) {
-  const lines = content
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((text) => ({ type: classifyLine(text), text, citations }));
+  const lines: AnswerLine[] = [];
+  // Older turns stored model-written totals without their field labels.
+  // Leave the stored transcript untouched and preserve the other cited lines.
+  let warned = false;
+  for (const text of content.split("\n")) {
+    if (!text.trim()) continue;
+    const type = classifyLine(text);
+    if (text.includes(CALC_MARKER) && !hasCalculation) {
+      if (!warned) {
+        lines.push({
+          type: "content", citations: [],
+          text: "I can’t verify this earlier calculation. Check the Income and Tax Estimator.",
+        });
+        warned = true;
+      }
+    } else if (type === "no_basis") {
+      lines.push({
+        type: "content", citations: [],
+        text: "I couldn’t verify this point. Check the e-Filing portal before acting.",
+      });
+    } else {
+      lines.push({ type, text, citations });
+    }
+  }
   return <AnswerBlocks lines={lines} onCiteClick={onCiteClick} />;
 }

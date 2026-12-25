@@ -6,7 +6,7 @@
 
 import { Loader2, RotateCw } from "lucide-react";
 import type { ClickedCitation } from "@/components/citation-dialog";
-import { AnswerBlocks } from "@/lib/markdown";
+import { AnswerBlocks, OfficialHelpText } from "@/lib/markdown";
 import type { ClaimEvent, Stage, WithheldEvent } from "@/lib/sse";
 
 const STAGE_LABELS: Record<Stage, string> = {
@@ -26,10 +26,7 @@ interface Props {
   events: (ClaimEvent | WithheldEvent)[];
   clarify: string[];
   disclaimer: string | null;
-  // The fixed/gated answer text carried on the final event (a refusal, the
-  // conversational reply, the insufficient-evidence message, or the
-  // guidance-only notice) — never a claim, so no Typewriter and no citation
-  // chips.
+  // A fixed notice can accompany a partially answered request.
   finalText?: string | null;
   // Provision paths actually searched, shown under `finalText` only when it
   // names an insufficient-evidence refusal.
@@ -53,7 +50,7 @@ export function TurnStream({
   onCiteClick,
 }: Props) {
   const nothingYet =
-    !pending && !streaming && events.length === 0 && !error && !disclaimer;
+    !pending && !streaming && events.length === 0 && !error && !disclaimer && !finalText;
   if (nothingYet) return null;
   const claims = events.filter(
     (event): event is ClaimEvent => event.kind === "claim",
@@ -91,11 +88,8 @@ export function TurnStream({
         )}
 
         {finalText && (
-          // A fixed/gated template, not a claim — no Typewriter, no chips.
-          // Above the claims: on a guidance-only turn it is the
-          // notice that the guidance below is not from the Act.
           <p className="whitespace-pre-line text-[16.5px] leading-relaxed text-foreground">
-            {finalText}
+            <OfficialHelpText text={finalText} />
           </p>
         )}
 

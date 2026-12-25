@@ -9,7 +9,14 @@ from enum import StrEnum
 from taxverity.calculator.comparison import RegimeComparison, compare_regimes
 from taxverity.calculator.rates import OutsideAct, load_rates, supported_tax_years
 from taxverity.calculator.settlement import Settlement, settle
-from taxverity.facts import Fact, FactField, FactStatus, ResidentialStatus, UserFacts
+from taxverity.facts import (
+    Fact,
+    FactField,
+    FactStatus,
+    Regime,
+    ResidentialStatus,
+    UserFacts,
+)
 
 SCOPE_STAGE_VERSION = 2
 
@@ -25,6 +32,7 @@ class OutOfScope(StrEnum):
     HEAD_NOT_COMPUTED = "head_not_computed"
     DEDUCTION_NOT_IDENTIFIED = "deduction_not_identified"
     UNMAPPED_FACT = "unmapped_fact"
+    UNSUPPORTED_REGIME = "unsupported_regime"
 
 
 # Income the calculator has no computation for. A stated nil is not income, so
@@ -36,9 +44,8 @@ HEADS_NOT_COMPUTED = (
     FactField.CAPITAL_GAINS_LONG_TERM,
 )
 
-# Neither changes a section 202(1) computation. The option under 202(4) is shown
-# beside it whatever the person says, and age reaches only section 126, whose
-# limit the comparison already leaves undetermined.
+# Check the regime before building inputs. Age only affects a deduction on
+# the comparison side whose final tax is outside the verified calculation.
 NOT_INPUTS = (FactField.REGIME, FactField.AGE)
 
 INPUT_FIELDS = tuple(f for f in FactField if f not in NOT_INPUTS)
@@ -111,6 +118,19 @@ def route(facts: UserFacts) -> ScopeDecision:
         )
         for fact in facts.unmapped
     ]
+    regime = facts.get(FactField.REGIME)
+    if (
+        regime
+        and regime.status in (FactStatus.STATED, FactStatus.INFERRED)
+        and regime.value == Regime.OLD
+    ):
+        blockers.append(
+            Blocker(
+                OutOfScope.UNSUPPORTED_REGIME,
+                "old regime rates are unavailable",
+                FactField.REGIME,
+            )
+        )
     usable: dict[FactField, Fact] = {}
     unknown, unconfirmed = [], []
     for name in INPUT_FIELDS:

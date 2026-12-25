@@ -14,11 +14,30 @@ from taxverity.calculator.materiality import (
     probe,
     provisional_fields,
 )
-from taxverity.calculator.scope import Computation, Route, compute, route
+from taxverity.calculator.presentation import summarize as _computation_summary
+from taxverity.calculator.scope import (
+    Blocker,
+    Computation,
+    OutOfScope,
+    Route,
+    compute,
+    route,
+)
 from taxverity.calculator.scope import run as run_calculator
-from taxverity.facts import FIELDS, FactField, FactStatus, UserFacts, ValueKind
-from taxverity.generation.claims import ClaimEvent, WithheldEvent, strip_all_markers
-from taxverity.generation.generate import render_computation
+from taxverity.facts import (
+    FIELDS,
+    FactField,
+    FactStatus,
+    UnmappedFact,
+    UserFacts,
+    ValueKind,
+)
+from taxverity.generation.claims import (
+    ClaimEvent,
+    ClaimType,
+    WithheldEvent,
+    strip_all_markers,
+)
 from taxverity.generation.verifier import numbers_in
 from taxverity.graph.state import (
     CALCULATION_CLARIFY,
@@ -32,6 +51,7 @@ from taxverity.graph.state import (
     StageEvent,
     TraceEntry,
 )
+from taxverity.llm.client import LLMError
 from taxverity.llm.extract import no_facts
 from taxverity.memory.contextualize import (
     is_style_followup,
@@ -44,10 +64,23 @@ from taxverity.memory.fact_state import (
     save_fact_state,
 )
 from taxverity.observability import get_logger
-from taxverity.reasoning.validate import ValidatedAnalysis, validate
+from taxverity.reasoning.validate import (
+    ValidatedAnalysis,
+    confirmed_situation_refs,
+    validate,
+)
 from taxverity.retrieval.base import ScoredChunk
+from taxverity.retrieval.dense import DenseRetrievalError
+from taxverity.retrieval.rerank import RerankError
 from taxverity.safety.classifier import Intent, ScopeCategory
-from taxverity.safety.evidence_gate import guidance_lines, release
+from taxverity.safety.evidence_gate import (
+    CALCULATION_GAP,
+    answer_gaps,
+    gap_text,
+    merge_replies,
+    release,
+    requests_calculation,
+)
 from taxverity.threads.store import append_message, list_messages
 
 logger = get_logger(__name__)
@@ -245,7 +278,30 @@ def retrieve_retry(
 ) -> dict:
     emit = writer or get_stream_writer()
     emit(StageEvent(stage="refining search").model_dump())
-    result = _retrieve(state, deps, writer, k=RETRY_POOL, expand=True)
+    focus = tuple(dict.fromkeys(gap.query for gap in state.get("gaps", ())))[:4]
+    retry_state = {**state, "sub_queries": focus} if focus else state
+    try:
+        result = _retrieve(retry_state, deps, writer, k=RETRY_POOL, expand=True)
+        # Passage numbers are local to one pack. Recheck conditions if they change.
+        if result["pack"].units != state.get("pack", result["pack"]).units:
+            analysis = reason({**state, **result}, deps, writer=emit)
+            result.update(analysis)
+            previous_questions = {m.question for m in state.get("missing_facts", ())}
+            retained = tuple(
+                q
+                for q in state.get("clarify_questions", ())
+                if q not in previous_questions
+            )
+            result.update(
+                decide(
+                    {**state, **result, "clarify_questions": retained},
+                    deps,
+                    writer=emit,
+                )
+            )
+    except (LLMError, DenseRetrievalError, RerankError, TimeoutError, ConnectionError):
+        logger.warning("Corrective search failed. Preserving the first response.")
+        return {"retried": True, "retry_failed": True}
     result["retried"] = True
     return result
 
@@ -319,7 +375,14 @@ def _retrieve(
 
         def timed_search(sub_query: str) -> tuple[Sequence[ScoredChunk], float]:
             started = time.perf_counter()
-            found = deps.retriever.search(sub_query, k)
+            try:
+                found = deps.retriever.search(sub_query, k)
+            except (DenseRetrievalError, RerankError, TimeoutError, ConnectionError):
+                if expand or len(sub_queries) == 1:
+                    raise
+                # Keep other searches usable and retry only the unanswered part.
+                logger.warning("One part of a multi-part search failed.")
+                found = []
             return found, (time.perf_counter() - started) * 1000
 
         with ThreadPoolExecutor(max_workers=SUBQUERY_WORKERS) as pool:
@@ -356,8 +419,32 @@ def route_calc(
     state: GraphState, deps: GraphDeps, writer: Writer | None = None
 ) -> dict:
     emit = writer or get_stream_writer()
-    facts = state["fact_state"].as_user_facts()
-    decision = route(facts)
+    thread = state["fact_state"]
+    facts = thread.as_user_facts()
+    intent = state.get("intent")
+    if intent is not None and not requests_calculation(state.get("query", ""), intent):
+        # A definition should not trigger a calculator questionnaire just
+        # because this thread already contains a salary.
+        return {"computation": None, "assumed_nil": (), "clarify_questions": ()}
+    extraction = state.get("extraction")
+    unmodelled = list(extraction.facts.unmapped) if extraction else []
+    for fact in thread.situation_facts():
+        description = f"{fact.name} {fact.raw_value} {fact.source_span}".replace(
+            "_", " "
+        )
+        if re.search(
+            r"\b(?:income|earn\w*|freelanc\w*|business|gains?|dividends?|rental|crypto\w*)\b",
+            description,
+            re.I,
+        ):
+            unmodelled.append(
+                UnmappedFact(
+                    name=fact.name,
+                    raw_value=fact.raw_value,
+                    source_span=fact.source_span,
+                )
+            )
+    decision = route(facts.model_copy(update={"unmapped": tuple(unmodelled)}))
     computation: Computation | None = None
     clarify_questions: tuple[str, ...] = ()
     assumed: tuple[FactField, ...] = ()
@@ -383,8 +470,9 @@ def route_calc(
         if any(f in provisional_fields(found) for f in OTHER_INCOME_FIELDS):
             asked.append(OTHER_INCOME_CLARIFY)
         clarify_questions = tuple(asked)
-    elif (
-        decision.route is Route.INCOMPLETE and state.get("intent") is Intent.CALCULATION
+    elif decision.route is Route.INCOMPLETE and intent in (
+        Intent.CALCULATION,
+        Intent.MULTI_ISSUE,
     ):
         clarify_questions = (CALCULATION_CLARIFY,)
     if clarify_questions:
@@ -400,6 +488,7 @@ def route_calc(
 _REASONING_INTENTS = frozenset(
     {
         Intent.ELIGIBILITY,
+        Intent.DEDUCTION_EXEMPTION,
         Intent.CALCULATION,
         Intent.COMPARISON,
         Intent.APPLICABILITY,
@@ -510,6 +599,7 @@ def _analysis_from_state(state: GraphState) -> ValidatedAnalysis | None:
         applicability=state.get("applicability") or (),
         missing_facts=state.get("missing_facts") or (),
         answer_plan=state["answer_plan"],
+        situation_refs=confirmed_situation_refs(state["fact_state"]),
     )
 
 
@@ -518,6 +608,22 @@ def generate_verify(
 ) -> dict:
     """Releases only what will be served."""
     emit = writer or get_stream_writer()
+    if state.get("retry_failed"):
+        for event in state.get("released", []):
+            emit(event.model_dump())
+        return {}
+    try:
+        return _generate_response(state, deps, emit)
+    except (LLMError, TimeoutError, ConnectionError):
+        if not state.get("retried"):
+            raise
+        logger.warning("Corrective generation failed. Preserving the first response.")
+        for event in state.get("released", []):
+            emit(event.model_dump())
+        return {}
+
+
+def _generate_response(state: GraphState, deps: GraphDeps, emit: Writer) -> dict:
     facts = state["fact_state"].as_user_facts()
     emit(StageEvent(stage="writing").model_dump())
     events = deps.generator.generate(
@@ -540,12 +646,64 @@ def generate_verify(
         on_repair=lambda: emit(StageEvent(stage="checking").model_dump()),
     )
     answer_text, released = release(state["pack"], events)
-    if answer_text is not None and not state.get("retried"):
-        # Gated with the retry still to come: the retry's pass replaces this.
-        released = []
-    for event in released:
-        emit(event.model_dump())
-    return {"events": list(events), "answer_text": answer_text}
+    previous = state.get("released") or []
+    if state.get("retried") and previous:
+        released = merge_replies(previous, released, state.get("gaps", ()))
+        answer_text = None
+    gaps = answer_gaps(
+        state["query"],
+        released or events,
+        intent=state.get("intent"),
+        sub_queries=state.get("sub_queries", ()),
+        calculated=any(
+            isinstance(e, ClaimEvent) and e.type is ClaimType.COMPUTATION
+            for e in released
+        ),
+        questions=state.get("clarify_questions", ()),
+    )
+    if gaps:
+        answer_text = gap_text(gaps)
+    decision = state.get("scope_decision")
+    if decision and decision.route is Route.TEXT_ONLY:
+        explanation = _unsupported_calculation(decision.blockers)
+        answer_text = "\n".join(filter(None, (explanation, answer_text)))
+        if CALCULATION_GAP not in answer_text:
+            answer_text += "\n" + CALCULATION_GAP
+    elif released and state.get("computation") and state["computation"].not_computed:
+        answer_text = "\n".join(filter(None, [answer_text, CALCULATION_GAP]))
+    # Wait for the one retry before emitting anything. The first answer can
+    # still supply a verified part if the new search turns up nothing.
+    if state.get("retried") or (released and not gaps):
+        for event in released:
+            emit(event.model_dump())
+    return {
+        "events": released or list(events),
+        "released": released,
+        "answer_text": answer_text,
+        "gaps": gaps,
+    }
+
+
+def _unsupported_calculation(blockers: Sequence[Blocker]) -> str:
+    explanations = {
+        OutOfScope.UNSUPPORTED_REGIME: "I don’t have verified old regime rates.",
+        OutOfScope.UNSUPPORTED_TAX_YEAR: "I don’t have verified rates for that period.",
+        OutOfScope.DEDUCTION_NOT_IDENTIFIED: "I need the name of the deduction to check how it affects your tax.",
+        OutOfScope.UNMAPPED_FACT: "The calculator can’t account for all the details you gave.",
+    }
+    income = {
+        FactField.HOUSE_PROPERTY_INCOME: "income or losses from house property",
+        FactField.BUSINESS_INCOME: "business income or losses",
+        FactField.CAPITAL_GAINS_SHORT_TERM: "short-term capital gains or losses",
+        FactField.CAPITAL_GAINS_LONG_TERM: "long-term capital gains or losses",
+    }
+    messages = []
+    for blocker in blockers:
+        if blocker.reason is OutOfScope.HEAD_NOT_COMPUTED:
+            messages.append(f"The calculator doesn’t cover {income[blocker.field]}.")
+        else:
+            messages.append(explanations[blocker.reason])
+    return " ".join(dict.fromkeys(messages))
 
 
 def finalize(state: GraphState, deps: GraphDeps, writer: Writer | None = None) -> dict:
@@ -556,35 +714,31 @@ def finalize(state: GraphState, deps: GraphDeps, writer: Writer | None = None) -
     route_label = (
         decision.route.value if decision is not None else state["category"].value
     )
-    events = state.get("events", [])
+    events = state.get("released", state.get("events", []))
     answer_text = state.get("answer_text")
-    text = answer_text if answer_text is not None else _served_text(events)
+    text = "\n".join(filter(None, [answer_text, _served_text(events)]))
     computation = state.get("computation")
-    if answer_text is not None:
-        # A gated turn keeps only its guidance lines; a refusal
-        # or conversational reply has no events at all.
-        events = guidance_lines(events)
-        if events:
-            text = answer_text + "\n" + _served_text(events)
+    summary = None
+    if computation is not None and any(
+        isinstance(e, ClaimEvent) and e.type is ClaimType.COMPUTATION for e in events
+    ):
+        summary = _computation_summary(computation, state.get("assumed_nil", ()))
     citations = _served_citations(events)
     pack = state.get("pack")
     searched = (
         tuple(unit.citation for unit in pack.units)
-        if answer_text is not None and pack is not None
+        if answer_text is not None and pack is not None and not events
         else ()
     )
     trace = tuple(TraceEntry(**entry) for entry in state.get("trace", []))
     final_event = FinalEvent(
         route=route_label,
-        computation=_computation_summary(computation)
-        if computation is not None
-        else None,
+        computation=summary,
         citations=citations,
         text=answer_text,
         searched=searched,
         trace=trace,
     )
-    emit(final_event.model_dump())
     append_message(
         deps.conn, state["user_id"], state["thread_id"], "user", state["question"]
     )
@@ -596,12 +750,14 @@ def finalize(state: GraphState, deps: GraphDeps, writer: Writer | None = None) -
         text,
         payload={
             "citations": _served_citation_records(events),
+            "computation": summary,
             "withheld": _withheld_records(events),
             "clarify_questions": list(state.get("clarify_questions", ())),
             "trace": [entry.model_dump() for entry in trace],
             "structured": answer_text is None or bool(events),
         },
     )
+    emit(final_event.model_dump())
     return {"final": final_event}
 
 
@@ -655,11 +811,3 @@ def _withheld_records(events: list[ClaimEvent | WithheldEvent]) -> list[dict[str
         for event in events
         if isinstance(event, WithheldEvent)
     ]
-
-
-def _computation_summary(computation: Computation) -> dict[str, str]:
-    return {
-        "tax_year": computation.comparison.tax_year,
-        "payable": str(computation.comparison.under_202_1.payable.amount),
-        "trace": render_computation(computation),
-    }

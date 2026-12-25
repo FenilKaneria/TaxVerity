@@ -6,7 +6,13 @@ import re
 from typing import Any
 
 from taxverity.config import Settings
-from taxverity.generation.verifier import STATUTORY_VOCAB, canonical_path, numbers_in
+from taxverity.generation.claims import personal_decision
+from taxverity.generation.verifier import (
+    STATUTORY_VOCAB,
+    canonical_path,
+    numbers_in,
+    unverified_instruction,
+)
 from taxverity.llm.cache import CachedLLMClient
 from taxverity.llm.client import LLMClient, LLMError, Message, Provider
 from taxverity.llm.tracing import LangfuseTracer, TracedLLMClient
@@ -61,7 +67,7 @@ What I can do:
 • Check whether a deduction or exemption fits your situation
 • Work out your income tax under the new regime once you tell me your income
 • Compare two options, such as HRA against home-loan interest
-• Explain how to file a return or claim something
+• Explain filing rules and point you to official help for steps I can’t verify
 
 Try asking:
 • "My salary is 15 lakh. How much tax do I pay?"
@@ -153,7 +159,11 @@ def _looks_statutory(text: str) -> bool:
         return True
     if numbers_in(text):
         return True
-    if STATUTORY_VOCAB.search(text):
+    if (
+        STATUTORY_VOCAB.search(text)
+        or personal_decision(text)
+        or unverified_instruction(text)
+    ):
         return True
     return any(
         canonical_path(token) is not None for token in _CANDIDATE_TOKEN.findall(text)

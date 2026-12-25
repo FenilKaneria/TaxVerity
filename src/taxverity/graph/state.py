@@ -12,6 +12,7 @@ from uuid import UUID
 import psycopg
 from pydantic import BaseModel, ConfigDict
 
+from taxverity.calculator.presentation import ComputationSummary
 from taxverity.calculator.scope import Computation, ScopeDecision
 from taxverity.chunking.models import Chunk
 from taxverity.facts import FactField
@@ -30,6 +31,7 @@ from taxverity.reasoning.reason import Reasoner
 from taxverity.retrieval.base import Retriever, ScoredChunk
 from taxverity.retrieval.evidence import EVIDENCE_POOL, EvidencePack, EvidencePacker
 from taxverity.safety.classifier import Intent, IntentClassifier, ScopeCategory
+from taxverity.safety.evidence_gate import Gap
 
 GRAPH_STAGE_VERSION = 12
 
@@ -77,15 +79,12 @@ class FinalEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     route: str
-    computation: dict[str, str] | None
+    computation: ComputationSummary | None
     citations: tuple[str, ...]
     disclaimer: str = DISCLAIMER
     # Per-node timings for the always-visible trace panel.
     trace: tuple[TraceEntry, ...] = ()
-    # The fixed/gated answer text — a refusal template, the conversational
-    # reply, or the insufficient-evidence message. None means the turn served
-    # claim events and the browser already rendered the answer from those; a
-    # non-None value is never a duplicate of already-streamed claim text.
+    # Fixed text can accompany grounded events when only part was answered.
     text: str | None = None
     # Provision paths the evidence pack actually held when `text` names an
     # insufficient-evidence refusal — makes that refusal auditable rather than
@@ -190,6 +189,9 @@ class GraphState(TypedDict, total=False):
     pack: EvidencePack
     events: list[ClaimEvent | WithheldEvent]
     answer_text: str | None
+    gaps: tuple[Gap, ...]
+    released: list[ClaimEvent | WithheldEvent]
+    retry_failed: bool
     retried: bool  # Set by `retrieve_retry`, bounds the corrective loop to one cycle.
     trace: Annotated[list[dict[str, str | float]], operator.add]
     final: FinalEvent

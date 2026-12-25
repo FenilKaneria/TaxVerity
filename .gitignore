@@ -2,7 +2,8 @@
 # Reproducibility is via the content hash recorded in the corpus manifest
 # (Step 1.2), not via version control of the blob itself.
 Income-tax-Act-2025.pdf
-
+TaxVerity-implementation-roadmap.md
+Clear-reliable-tax-guidance-in-TaxVerity.md
 # Assistant config and the local planning documents it maintains.
 # Untracked by explicit project decision: the repo carries code, not the
 # planning spine. Both are still the working source of truth locally.

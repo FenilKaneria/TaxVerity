@@ -26,7 +26,7 @@ from taxverity.guests.quota import (
 from taxverity.llm.tracing import flush_traces
 from taxverity.observability import get_logger
 from taxverity.safety.classifier import Intent, ScopeCategory
-from taxverity.safety.evidence_gate import release
+from taxverity.safety.evidence_gate import answer_gaps, gap_text, release
 
 logger = get_logger(__name__)
 
@@ -192,7 +192,15 @@ def create_guest_turn_route(
                     computation=None,
                     intent=getattr(result, "intent", None),
                 )
+                gaps = answer_gaps(
+                    body.question,
+                    events,
+                    intent=getattr(result, "intent", None),
+                    sub_queries=getattr(result, "sub_queries", ()) or (),
+                )
                 answer_text, events = release(pack, events)
+                if gaps:
+                    answer_text = gap_text(gaps)
                 for event in events:
                     yield _sse(event.model_dump())
                 trace.append(

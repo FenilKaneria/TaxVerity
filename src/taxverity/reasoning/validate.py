@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 
 from taxverity.facts import FactStatus
-from taxverity.generation.verifier import ground_numbers, numbers_in
+from taxverity.generation.claims import personal_decision
+from taxverity.generation.verifier import (
+    ground_numbers,
+    numbers_in,
+    unverified_instruction,
+)
 from taxverity.memory.fact_state import ThreadFactState
 from taxverity.reasoning.models import (
     AnswerPlan,
@@ -18,7 +24,7 @@ from taxverity.reasoning.models import (
 )
 from taxverity.retrieval.evidence import EvidencePack
 
-VALIDATE_STAGE_VERSION = 1
+VALIDATE_STAGE_VERSION = 2
 
 MAX_QUESTION_LENGTH = 240
 
@@ -29,6 +35,7 @@ class ValidatedAnalysis:
     applicability: tuple[ConditionCheck, ...]
     missing_facts: tuple[MissingFact, ...]
     answer_plan: AnswerPlan
+    situation_refs: frozenset[str] = frozenset()
 
     @property
     def has_governing_rule(self) -> bool:
@@ -41,6 +48,13 @@ def validate(
     valid_markers = range(1, len(pack.units) + 1)
     known_facts = _known_fact_names(fact_state)
 
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for rule in analysis.legal_rules:
+        for condition in rule.conditions:
+            if condition.id in seen:
+                duplicates.add(condition.id)
+            seen.add(condition.id)
     rules: list[LegalRule] = []
     condition_markers: dict[str, tuple[int, ...]] = {}
     for raw_rule in analysis.legal_rules:
@@ -51,12 +65,16 @@ def validate(
         for condition in rule.conditions:
             condition_markers[condition.id] = condition.markers or rule.markers
 
+    conditions = {c.id: c for rule in rules for c in rule.conditions}
     applicability: list[ConditionCheck] = []
     unknown_condition_ids: set[str] = set()
     for check in analysis.applicability:
-        if check.condition_id not in condition_markers:
+        if (
+            check.condition_id in duplicates
+            or check.condition_id not in condition_markers
+        ):
             continue
-        validated = _validate_check(check, known_facts)
+        validated = _validate_check(check, known_facts, conditions[check.condition_id])
         applicability.append(validated)
         if validated.status is CheckStatus.UNKNOWN:
             unknown_condition_ids.add(check.condition_id)
@@ -66,7 +84,11 @@ def validate(
         if missing.condition_id not in unknown_condition_ids:
             continue
         allowed = _grounded_numbers(pack, condition_markers[missing.condition_id])
-        if not (numbers_in(missing.question) <= allowed):
+        if (
+            unverified_instruction(missing.question)
+            or personal_decision(missing.question)
+            or not numbers_in(missing.question) <= allowed
+        ):
             continue
         missing_facts.append(_capped(missing))
 
@@ -78,6 +100,7 @@ def validate(
         applicability=tuple(applicability),
         missing_facts=tuple(missing_facts),
         answer_plan=answer_plan,
+        situation_refs=confirmed_situation_refs(fact_state),
     )
 
 
@@ -100,6 +123,9 @@ def _validate_rule(
         )
         is not None
     )
+    # A dropped condition must not silently make eligibility easier to prove.
+    if len(conditions) != len(rule.conditions):
+        return None
     return rule.model_copy(
         update={
             "markers": markers,
@@ -140,11 +166,35 @@ def _validate_condition(
     return condition.model_copy(update={"markers": own_markers})
 
 
-def _validate_check(check: ConditionCheck, known_facts: set[str]) -> ConditionCheck:
+# A known field is not necessarily evidence of the condition being tested.
+# Use distinct cues for the closed facts and matching open-ended facts.
+_FACT_TOPICS = tuple(
+    re.compile(s, re.I)
+    for s in (
+        r"\b(?:residen(?:ce|cy|t|tial)|nonresident)\b",
+        r"\b(?:age|aged|senior citizen|years old)\b",
+        r"\b(?:house|home|property|rent(?:al|ed)?|let out)\b",
+        r"\b(?:salary|salaried|wages?)\b",
+        r"\b(?:regime|opted out)\b",
+        r"\b(?:capital gains?|shares?|stocks?)\b",
+        r"\b(?:insurance|premium)\b",
+    )
+)
+
+
+def _validate_check(
+    check: ConditionCheck, known_facts: set[str], condition: Condition
+) -> ConditionCheck:
     if check.status not in (CheckStatus.SATISFIED, CheckStatus.NOT_SATISFIED):
         return check
-    if any(_normalise_ref(ref) in known_facts for ref in check.fact_refs):
-        return check
+    refs = {_normalise_ref(ref) for ref in check.fact_refs}
+    if refs and refs <= known_facts:
+        names = " ".join(refs).replace("_", " ")
+        if all(
+            not topic.search(condition.text) or topic.search(names)
+            for topic in _FACT_TOPICS
+        ):
+            return check
     return check.model_copy(update={"status": CheckStatus.UNKNOWN})
 
 
@@ -178,13 +228,16 @@ def _known_fact_names(fact_state: ThreadFactState) -> set[str]:
     for field_, fact in fact_state.facts.items():
         if fact.status in (FactStatus.STATED, FactStatus.INFERRED):
             names.add(_normalise_ref(field_.value))
-    # `fact_state.situation` is already keyed by the normalised name.
-    names |= {
-        key
-        for key, situation_fact in fact_state.situation.items()
-        if situation_fact.status in (FactStatus.STATED, FactStatus.INFERRED)
-    }
+    names.update(confirmed_situation_refs(fact_state))
     return names
+
+
+def confirmed_situation_refs(fact_state: ThreadFactState) -> frozenset[str]:
+    return frozenset(
+        key
+        for key, fact in fact_state.situation.items()
+        if fact.status in (FactStatus.STATED, FactStatus.INFERRED)
+    )
 
 
 def _fact_numbers(fact_state: ThreadFactState) -> frozenset[Decimal]:

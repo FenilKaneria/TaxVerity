@@ -1,4 +1,4 @@
-import type { TraceEntry } from "./sse";
+import type { TraceEntry, ComputationSummary } from "./sse";
 import { authorizedJson } from "./api";
 
 export interface Thread {
@@ -30,6 +30,7 @@ export interface Message {
   clarify_questions: string[];
   trace: TraceEntry[];
   structured: boolean;
+  computation?: ComputationSummary | null;
   created_at: string;
 }
 
